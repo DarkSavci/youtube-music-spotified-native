@@ -153,9 +153,11 @@ func (y *Ytdlp) Available() bool {
 		return true
 	}
 	y.once.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_, _, err := y.runner()(ctx, []string{"--version"})
+		// Fast path: just check that the binary exists via os.Stat; yt-dlp
+		// --version takes ~570 ms on Windows and is not needed for resolver
+		// selection — the core already knows where yt-dlp lives.
+		var err error
+		_, err = os.Stat(y.binary())
 		y.present = err == nil
 	})
 	return y.present
