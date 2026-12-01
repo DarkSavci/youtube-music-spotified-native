@@ -2,6 +2,12 @@
 
 Every release of Youtube Music Spotified Native, newest first.
 
+## Unreleased
+
+### Fixed
+
+- The native resolver works with the current YouTube player again: it no longer fails every track with `addOnDisposeCallback is not a function` and falls back to yt-dlp, so uncached tracks start in well under a second instead of several
+
 ## 0.7.2 — 2026-11-19
 
 ### New
