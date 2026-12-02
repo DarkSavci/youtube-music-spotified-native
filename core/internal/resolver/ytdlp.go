@@ -153,9 +153,11 @@ func (y *Ytdlp) Available() bool {
 		return true
 	}
 	y.once.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_, _, err := y.runner()(ctx, []string{"--version"})
+		// Found, not run: `yt-dlp --version` starts Python and holds up the
+		// launch by over a second. LookPath takes a full path as it is and
+		// searches PATH for the bare name. A copy that is there but cannot run
+		// fails its first resolve, and the chain falls back past it.
+		_, err := exec.LookPath(y.binary())
 		y.present = err == nil
 	})
 	return y.present

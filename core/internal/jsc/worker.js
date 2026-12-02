@@ -12,6 +12,21 @@
 // slow part; its two functions are then kept, and a solve is two calls.
 // Runs under QuickJS-NG (`qjs --std`) and deno.
 
+/*
+ * The ejs preprocessor keeps only assignment and literal statements from the
+ * player's top-level body. That drops inheritance setup such as
+ * `g.z(QD, g.Q)`, while a later `var x = new QD()` still runs, so the instance
+ * has no `addOnDisposeCallback` and evaluating the player throws. The player
+ * only uses it to register cleanup on objects that live for the whole solve,
+ * so a non-enumerable no-op is enough. It must be non-enumerable: the player's
+ * own inheritance helper copies inherited properties with `for...in`.
+ */
+Object.defineProperty(Object.prototype, "addOnDisposeCallback", {
+  value: function () {},
+  configurable: true,
+  writable: true,
+});
+
 const players = new Map();
 
 // What jsc does with a preprocessed player on every call, done once: the

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -68,6 +69,11 @@ var validID = regexp.MustCompile(`^[A-Za-z0-9_-]{6,64}$`)
 var ErrBadID = errors.New("audiocache: invalid track id")
 
 // New opens the cache in dir, creating it, and reads what is already there.
+//
+// Every track's record is checked against its audio at each start. The
+// records come from indexFile where it still matches them, so a start opens
+// one file instead of one per track; the folder is listed either way, and
+// what it says on disk wins.
 func New(dir string, maxBytes int64) (*Cache, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -88,41 +94,114 @@ func New(dir string, maxBytes int64) (*Cache, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The listing carries each file's size and time, so a track costs no
+	// further call to the filesystem unless its record has to be read.
+	files := make(map[string]fs.FileInfo, len(entries))
 	for _, e := range entries {
+		if info, err := e.Info(); err == nil {
+			files[e.Name()] = info
+		}
+	}
+	index := readIndex(dir)
+	fresh := make(map[string]indexEntry, len(files)/2)
+	stale := len(index.Tracks) == 0
+	for name := range files {
 		// Audio with no record is a write that never finished.
-		if id, ok := strings.CutSuffix(e.Name(), ".audio"); ok {
-			if _, err := os.Stat(c.metaPath(id)); err != nil {
-				_ = os.Remove(filepath.Join(dir, e.Name()))
+		if id, ok := strings.CutSuffix(name, ".audio"); ok {
+			if _, ok := files[id+".json"]; !ok {
+				_ = os.Remove(filepath.Join(dir, name))
 			}
 			continue
 		}
-		id, ok := strings.CutSuffix(e.Name(), ".json")
+		id, ok := strings.CutSuffix(name, ".json")
 		if !ok || !validID.MatchString(id) {
 			continue
 		}
-		raw, err := os.ReadFile(c.metaPath(id))
-		var m Meta
-		if err != nil || json.Unmarshal(raw, &m) != nil {
-			c.remove(id)
-			continue
+		record := files[name]
+		entry, ok := index.Tracks[id]
+		if !ok || !entry.matches(record) {
+			stale = true
+			raw, err := os.ReadFile(c.metaPath(id))
+			var m Meta
+			if err != nil || json.Unmarshal(raw, &m) != nil {
+				c.remove(id)
+				continue
+			}
+			entry = indexEntry{Meta: m, RecordSize: record.Size(), RecordTime: record.ModTime().UnixNano()}
 		}
 		// Trust the file over the record: a write cut short by a crash leaves
 		// the record claiming bytes that never landed.
-		info, err := os.Stat(c.dataPath(id))
-		if err != nil {
+		audio, ok := files[id+".audio"]
+		if !ok {
 			c.remove(id)
+			stale = true
 			continue
 		}
-		if info.Size() < m.Have {
-			m.Have = info.Size()
+		fresh[id] = entry
+		m := entry.Meta
+		if audio.Size() < m.Have {
+			m.Have = audio.Size()
 		}
 		c.metas[id] = &m
 		c.used += m.Have
+	}
+	if stale || len(fresh) != len(index.Tracks) {
+		writeIndex(dir, fresh)
 	}
 	c.mu.Lock()
 	c.evictLocked()
 	c.mu.Unlock()
 	return c, nil
+}
+
+// indexFile holds a copy of every track's record, read at start in place of
+// the records themselves. Too short a name to be read as a track.
+const indexFile = "index.json"
+
+// indexVersion changes when the index's shape does; an index of another
+// version is ignored and written again.
+const indexVersion = 1
+
+type trackIndex struct {
+	Version int                   `json:"version"`
+	Tracks  map[string]indexEntry `json:"tracks"`
+}
+
+// indexEntry is one record as it was read, and the size and time its file
+// had then. The record is rewritten whenever it changes, which changes those,
+// so a copy whose file still has them is the record.
+type indexEntry struct {
+	Meta       Meta  `json:"meta"`
+	RecordSize int64 `json:"recordSize"`
+	RecordTime int64 `json:"recordTime"`
+}
+
+func (e indexEntry) matches(record fs.FileInfo) bool {
+	return e.RecordSize == record.Size() && e.RecordTime == record.ModTime().UnixNano()
+}
+
+// readIndex returns the index, or an empty one when there is none to trust.
+func readIndex(dir string) trackIndex {
+	var index trackIndex
+	raw, err := os.ReadFile(filepath.Join(dir, indexFile))
+	if err != nil || json.Unmarshal(raw, &index) != nil || index.Version != indexVersion {
+		return trackIndex{}
+	}
+	return index
+}
+
+// writeIndex saves the index for the next start. Losing it costs only that
+// start's speed, so a failure is not reported.
+func writeIndex(dir string, tracks map[string]indexEntry) {
+	raw, err := json.Marshal(trackIndex{Version: indexVersion, Tracks: tracks})
+	if err != nil {
+		return
+	}
+	tmp := filepath.Join(dir, indexFile+".part")
+	if os.WriteFile(tmp, raw, 0o600) != nil {
+		return
+	}
+	_ = os.Rename(tmp, filepath.Join(dir, indexFile))
 }
 
 func (c *Cache) dataPath(id string) string { return filepath.Join(c.dir, id+".audio") }
