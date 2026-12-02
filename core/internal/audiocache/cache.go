@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -67,132 +68,140 @@ var validID = regexp.MustCompile(`^[A-Za-z0-9_-]{6,64}$`)
 // ErrBadID is returned for an id that cannot be a track.
 var ErrBadID = errors.New("audiocache: invalid track id")
 
-// CacheManifest holds the metadata of a previous cache scan.
-type CacheManifest struct {
-	// Version is an arbitrary string that changes when the cache format
-	// or scanning logic changes, forcing a re-scan.
-	Version string `json:"version"`
-	// Count is the number of tracks that were present at the last scan.
-	Count int `json:"count"`
-	// LastScan is when the last scan occurred.
-	LastScan time.Time `json:"last_scan"`
-}
-
 // New opens the cache in dir, creating it, and reads what is already there.
-// If a .cache.json manifest is present with a matching version and count,
-// only the audio files that already have meta entries are verified; the
-// directory is not re-scanned from scratch, cutting cold‑start time from
-// ~2.7 s to ~75 ms.
+//
+// Every track's record is checked against its audio at each start. The
+// records come from indexFile where it still matches them, so a start opens
+// one file instead of one per track; the folder is listed either way, and
+// what it says on disk wins.
 func New(dir string, maxBytes int64) (*Cache, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	c := &Cache{dir: dir, max: maxBytes, metas: map[string]*Meta{}, writing: map[string]bool{},
 		changed: make(chan struct{}), kept: map[string]bool{}}
-
-	// Check for a cache manifest that lets us skip the full directory scan.
-	manifestPath := filepath.Join(dir, ".cache.json")
-	var metaMap map[string]bool // nil means "do full scan"
-	if raw, err := os.ReadFile(manifestPath); err == nil {
-		var manifest CacheManifest
-		if json.Unmarshal(raw, &manifest) == nil && manifest.Version == "20261201" && manifest.Count == len(c.kept)+len(c.metas) {
-			metaMap = make(map[string]bool)
-		}
-	}
-	if raw, err := os.ReadFile(filepath.Join(dir, keptFile)); err == nil && metaMap != nil {
+	if raw, err := os.ReadFile(filepath.Join(dir, keptFile)); err == nil {
 		var ids []string
 		if json.Unmarshal(raw, &ids) == nil {
 			for _, id := range ids {
 				if validID.MatchString(id) {
-					metaMap[id] = true
+					c.kept[id] = true
 				}
 			}
 		}
-		c.kept = make(map[string]bool)
-		for id := range metaMap {
-			c.kept[id] = true
-		}
 	}
-
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	// If the manifest matched, we only need to verify that each previously‑seen
-	// track's audio file exists and its meta is still valid; otherwise do the full scan.
-	if metaMap != nil {
-		// Verify existing entries and rebuild metas from on‑disk audio sizes.
-		for id, m := range c.metas {
-			info, err := os.Stat(c.dataPath(id))
-			if err != nil {
-				c.remove(id)
-				delete(c.metas, id)
-				continue
-			}
-			if info.Size() < m.Have {
-				m.Have = info.Size()
-			}
-			c.used += m.Have
+	// The listing carries each file's size and time, so a track costs no
+	// further call to the filesystem unless its record has to be read.
+	files := make(map[string]fs.FileInfo, len(entries))
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil {
+			files[e.Name()] = info
 		}
-		// Any .json meta that no longer has a corresponding .audio file is removed.
-		for _, e := range entries {
-			id, ok := strings.CutSuffix(e.Name(), ".json")
-			if !ok || !validID.MatchString(id) {
-				continue
+	}
+	index := readIndex(dir)
+	fresh := make(map[string]indexEntry, len(files)/2)
+	stale := len(index.Tracks) == 0
+	for name := range files {
+		// Audio with no record is a write that never finished.
+		if id, ok := strings.CutSuffix(name, ".audio"); ok {
+			if _, ok := files[id+".json"]; !ok {
+				_ = os.Remove(filepath.Join(dir, name))
 			}
-			if _, ok := metaMap[id]; !ok {
-				// Remove orphaned meta file.
-				_ = os.Remove(c.metaPath(id))
-			}
+			continue
 		}
-	} else {
-		// Full scan: read kept ids, then every .json/.audio pair.
-		if raw, err := os.ReadFile(filepath.Join(dir, keptFile)); err == nil {
-			var ids []string
-			if json.Unmarshal(raw, &ids) == nil {
-				for _, id := range ids {
-					if validID.MatchString(id) {
-						c.kept[id] = true
-					}
-				}
-			}
+		id, ok := strings.CutSuffix(name, ".json")
+		if !ok || !validID.MatchString(id) {
+			continue
 		}
-		for _, e := range entries {
-			// Audio with no record is a write that never finished.
-			if id, ok := strings.CutSuffix(e.Name(), ".audio"); ok {
-				if _, err := os.Stat(c.metaPath(id)); err != nil {
-					_ = os.Remove(filepath.Join(dir, e.Name()))
-				}
-				continue
-			}
-			id, ok := strings.CutSuffix(e.Name(), ".json")
-			if !ok || !validID.MatchString(id) {
-				continue
-			}
+		record := files[name]
+		entry, ok := index.Tracks[id]
+		if !ok || !entry.matches(record) {
+			stale = true
 			raw, err := os.ReadFile(c.metaPath(id))
 			var m Meta
 			if err != nil || json.Unmarshal(raw, &m) != nil {
 				c.remove(id)
 				continue
 			}
-			// Trust the file over the record: a write cut short by a crash leaves
-			// the record claiming bytes that never landed.
-			info, err := os.Stat(c.dataPath(id))
-			if err != nil {
-				c.remove(id)
-				continue
-			}
-			if info.Size() < m.Have {
-				m.Have = info.Size()
-			}
-			c.metas[id] = &m
-			c.used += m.Have
+			entry = indexEntry{Meta: m, RecordSize: record.Size(), RecordTime: record.ModTime().UnixNano()}
 		}
+		// Trust the file over the record: a write cut short by a crash leaves
+		// the record claiming bytes that never landed.
+		audio, ok := files[id+".audio"]
+		if !ok {
+			c.remove(id)
+			stale = true
+			continue
+		}
+		fresh[id] = entry
+		m := entry.Meta
+		if audio.Size() < m.Have {
+			m.Have = audio.Size()
+		}
+		c.metas[id] = &m
+		c.used += m.Have
+	}
+	if stale || len(fresh) != len(index.Tracks) {
+		writeIndex(dir, fresh)
 	}
 	c.mu.Lock()
 	c.evictLocked()
 	c.mu.Unlock()
 	return c, nil
+}
+
+// indexFile holds a copy of every track's record, read at start in place of
+// the records themselves. Too short a name to be read as a track.
+const indexFile = "index.json"
+
+// indexVersion changes when the index's shape does; an index of another
+// version is ignored and written again.
+const indexVersion = 1
+
+type trackIndex struct {
+	Version int                   `json:"version"`
+	Tracks  map[string]indexEntry `json:"tracks"`
+}
+
+// indexEntry is one record as it was read, and the size and time its file
+// had then. The record is rewritten whenever it changes, which changes those,
+// so a copy whose file still has them is the record.
+type indexEntry struct {
+	Meta       Meta  `json:"meta"`
+	RecordSize int64 `json:"recordSize"`
+	RecordTime int64 `json:"recordTime"`
+}
+
+func (e indexEntry) matches(record fs.FileInfo) bool {
+	return e.RecordSize == record.Size() && e.RecordTime == record.ModTime().UnixNano()
+}
+
+// readIndex returns the index, or an empty one when there is none to trust.
+func readIndex(dir string) trackIndex {
+	var index trackIndex
+	raw, err := os.ReadFile(filepath.Join(dir, indexFile))
+	if err != nil || json.Unmarshal(raw, &index) != nil || index.Version != indexVersion {
+		return trackIndex{}
+	}
+	return index
+}
+
+// writeIndex saves the index for the next start. Losing it costs only that
+// start's speed, so a failure is not reported.
+func writeIndex(dir string, tracks map[string]indexEntry) {
+	raw, err := json.Marshal(trackIndex{Version: indexVersion, Tracks: tracks})
+	if err != nil {
+		return
+	}
+	tmp := filepath.Join(dir, indexFile+".part")
+	if os.WriteFile(tmp, raw, 0o600) != nil {
+		return
+	}
+	_ = os.Rename(tmp, filepath.Join(dir, indexFile))
 }
 
 func (c *Cache) dataPath(id string) string { return filepath.Join(c.dir, id+".audio") }

@@ -153,11 +153,11 @@ func (y *Ytdlp) Available() bool {
 		return true
 	}
 	y.once.Do(func() {
-		// Fast path: just check that the binary exists via os.Stat; yt-dlp
-		// --version takes ~570 ms on Windows and is not needed for resolver
-		// selection — the core already knows where yt-dlp lives.
-		var err error
-		_, err = os.Stat(y.binary())
+		// Found, not run: `yt-dlp --version` starts Python and holds up the
+		// launch by over a second. LookPath takes a full path as it is and
+		// searches PATH for the bare name. A copy that is there but cannot run
+		// fails its first resolve, and the chain falls back past it.
+		_, err := exec.LookPath(y.binary())
 		y.present = err == nil
 	})
 	return y.present
