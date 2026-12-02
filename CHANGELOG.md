@@ -2,6 +2,16 @@
 
 Every release of Youtube Music Spotified Native, newest first.
 
+## 0.7.3 — 2026-12-02
+
+### Faster
+
+- The desktop app starts over a second sooner where yt-dlp is installed
+
+### Fixed
+
+- Songs not yet on disk start in well under a second again, instead of several: YouTube's current player had sent every one of them the slow way
+
 ## 0.7.2 — 2026-11-19
 
 ### New
