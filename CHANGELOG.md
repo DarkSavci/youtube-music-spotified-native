@@ -2,16 +2,6 @@
 
 Every release of Youtube Music Spotified Native, newest first.
 
-## Unreleased
-
-### Faster
-
-- The desktop app starts over a second sooner where yt-dlp is installed: it is found instead of run to see that it is there
-
-### Fixed
-
-- The native resolver works with the current YouTube player again: it no longer fails every track with `addOnDisposeCallback is not a function` and falls back to yt-dlp, so uncached tracks start in well under a second instead of several
-
 ## 0.7.2 — 2026-11-19
 
 ### New
